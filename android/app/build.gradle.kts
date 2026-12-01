@@ -60,7 +60,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.15.0")
     implementation("com.github.bumptech.glide:glide:5.0.9")
     implementation("androidx.cardview:cardview:1.0.0")
-    implementation("androidx.security:security-crypto:1.0.0")
+    implementation("androidx.security:security-crypto:1.1.0")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
