@@ -81,72 +81,86 @@ class DiscoverHistoryTests(unittest.IsolatedAsyncioTestCase):
 class ShowHistoryActionTests(unittest.IsolatedAsyncioTestCase):
     async def test_unblock_show_readds_series_before_removing_history(self):
         decisions = {
-            "44": {
-                "action": "block",
-                "title": "Test Show",
-                "tvdbId": 9876,
-            }
+            "44": {"action": "block", "title": "Test Show", "tvdbId": 9876}
         }
-        lookup = {
-            "title": "Test Show",
-            "tvdbId": 9876,
-            "images": [],
-            "seasons": [],
+        lookup = {"title": "Test Show", "tvdbId": 9876, "images": [], "seasons": []}
+        api_url = f"{backend.SONARR_URL}/api/v3"
+        series_url = f"{api_url}/series"
+        lookup_url = f"{series_url}/lookup"
+        root_url = f"{api_url}/rootfolder"
+        profile_url = f"{api_url}/qualityprofile"
+        exclusion_url = f"{api_url}/importlistexclusion"
+        responses = {
+            ("GET", series_url): FakeResponse(200, []),
+            ("GET", lookup_url): FakeResponse(200, [lookup]),
+            ("GET", root_url): FakeResponse(200, [{"path": backend.SONARR_ROOT_FOLDER}]),
+            ("GET", profile_url): FakeResponse(200, [{"id": backend.SONARR_QUALITY_ID}]),
+            ("GET", exclusion_url): FakeResponse(200, []),
+            ("POST", series_url): FakeResponse(201, {"id": 77}),
         }
-        client = QueueAsyncClient(
-            [
-                FakeResponse(200, []),
-                FakeResponse(200, [lookup]),
-                FakeResponse(201, {"id": 77}),
-            ]
-        )
+        requests = []
         saved = []
+
+        def respond(method, url, kwargs):
+            self.assertIn((method, url), responses)
+            requests.append((method, url, kwargs))
+            return responses[method, url]
+
+        class RestoreClient(NoRequestAsyncClient):
+            async def get(self, url, **kwargs):
+                return respond("GET", url, kwargs)
+
+            async def post(self, url, **kwargs):
+                return respond("POST", url, kwargs)
+
+        def save_decisions(data):
+            self.assertIn(("POST", series_url), [(method, url) for method, url, _ in requests])
+            saved.append(dict(data))
 
         with (
             patch.object(backend, "load_show_decisions", return_value=decisions),
-            patch.object(
-                backend,
-                "save_show_decisions",
-                side_effect=lambda data, saved=saved: saved.append(dict(data)),
-            ),
-            patch.object(backend.httpx, "AsyncClient", return_value=client),
+            patch.object(backend, "save_show_decisions", side_effect=save_decisions),
+            patch.object(backend.httpx, "AsyncClient", return_value=RestoreClient()),
         ):
             result = await backend.unblock_show(44)
 
         self.assertEqual("unblock", result["action"])
-        self.assertEqual({}, saved[-1])
+        self.assertEqual([{}], saved)
         self.assertEqual(
             [
-                ("GET", f"{backend.SONARR_URL}/api/v3/importlistexclusion"),
-                ("GET", f"{backend.SONARR_URL}/api/v3/series/lookup"),
-                ("POST", f"{backend.SONARR_URL}/api/v3/series"),
+                ("GET", series_url),
+                ("GET", lookup_url),
+                ("GET", root_url),
+                ("GET", profile_url),
+                ("GET", exclusion_url),
+                ("POST", series_url),
             ],
-            [(method, url) for method, url, _ in client.requests],
+            [(method, url) for method, url, _ in requests],
         )
-        self.assertEqual(
-            {"term": "tvdb:9876"},
-            client.requests[1][2]["params"],
-        )
-        payload = client.requests[2][2]["json"]
+        request_kwargs = {(method, url): kwargs for method, url, kwargs in requests}
+        self.assertEqual({"term": "tvdb:9876"}, request_kwargs["GET", lookup_url]["params"])
+        payload = request_kwargs["POST", series_url]["json"]
         self.assertEqual(9876, payload["tvdbId"])
         self.assertEqual(backend.SONARR_ROOT_FOLDER, payload["rootFolderPath"])
-        self.assertEqual(backend.SONARR_QUALITY_ID, payload["qualityProfileId"])
+        self.assertEqual(int(backend.SONARR_QUALITY_ID), payload["qualityProfileId"])
 
     async def test_unkeep_show_removes_regular_and_super_keep_decisions(self):
         for action in ("keep", "super_keep"):
-            decisions = {"44": {"action": action}}
-            saved = []
-            with (
-                patch.object(backend, "load_show_decisions", return_value=decisions),
-                patch.object(
-                    backend,
-                    "save_show_decisions",
-                    side_effect=lambda data, saved=saved: saved.append(dict(data)),
-                ),
-            ):
-                result = await backend.unkeep_show(44)
-            self.assertEqual("unkeep", result["action"])
-            self.assertEqual({}, saved[-1])
+            with self.subTest(action=action):
+                decisions = {"44": {"action": action}}
+                with (
+                    patch.object(backend, "load_show_decisions", return_value=decisions),
+                    patch.object(backend, "save_show_decisions") as save_decisions,
+                    patch.object(backend.httpx, "AsyncClient") as async_client,
+                ):
+                    with self.assertRaises(backend.HTTPException) as raised:
+                        await backend.unkeep_show(44)
+
+                    self.assertEqual(409, raised.exception.status_code)
+                    self.assertIn("manual resolution", str(raised.exception.detail).lower())
+                    save_decisions.assert_not_called()
+                    async_client.assert_not_called()
+                    self.assertEqual({"44": {"action": action}}, decisions)
 
     async def test_unclean_show_remonitors_episodes_and_removes_history(self):
         decisions = {"44": {"action": "clean"}}

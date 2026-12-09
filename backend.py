@@ -1234,77 +1234,192 @@ async def get_shows(
     return {"shows": shows, "total": len(eligible)}
 
 
+def positive_sonarr_id(value):
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        try:
+            return int(value) or None
+        except ValueError:
+            return None
+    return None
+
+async def record_show_keep(show_id: int, action: str):
+    """Capture the Sonarr identity and settings needed to reverse a keep."""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{SONARR_URL}/api/v3/series/{show_id}",
+                headers={"X-Api-Key": SONARR_KEY},
+                timeout=15,
+            )
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=502, detail="Sonarr series lookup failed") from exc
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail="Sonarr series lookup failed")
+    try:
+        series = response.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Invalid Sonarr series response") from exc
+    tvdb_id = positive_sonarr_id(series.get("tvdbId")) if isinstance(series, dict) else None
+    if tvdb_id is None:
+        raise HTTPException(status_code=502, detail="Sonarr series has no valid TVDb ID")
+
+    poster_url = None
+    for image in series.get("images") or []:
+        if image.get("coverType") == "poster":
+            poster_url = image.get("remoteUrl") or image.get("url")
+            break
+    decision = {
+        "action": action,
+        "timestamp": datetime.now().isoformat(),
+        "title": series.get("title"),
+        "year": series.get("year"),
+        "posterUrl": poster_url,
+        "tvdbId": tvdb_id,
+    }
+    root = series.get("rootFolderPath")
+    if isinstance(root, str) and root.strip():
+        decision["rootFolderPath"] = root
+    quality = positive_sonarr_id(series.get("qualityProfileId"))
+    if quality is not None:
+        decision["qualityProfileId"] = quality
+
+    decisions = load_show_decisions()
+    decisions[str(show_id)] = decision
+    save_show_decisions(decisions)
+    return {"ok": True, "action": action}
+
+async def restore_sonarr_show(decision, *, remove_exclusion, allow_single_root):
+    """Ensure the exact stored TVDb series exists in Sonarr."""
+    tvdb_id = positive_sonarr_id(decision.get("tvdbId"))
+    if tvdb_id is None:
+        raise HTTPException(status_code=400, detail="No valid TVDb ID stored for restore")
+
+    headers = {"X-Api-Key": SONARR_KEY}
+    api_url = f"{SONARR_URL}/api/v3"
+    async with httpx.AsyncClient() as client:
+        async def sonarr_request(method, endpoint, statuses, detail, **kwargs):
+            try:
+                response = await method(
+                    f"{api_url}/{endpoint}", headers=headers, timeout=30, **kwargs
+                )
+            except httpx.RequestError as exc:
+                raise HTTPException(status_code=502, detail=detail) from exc
+            if response.status_code not in statuses:
+                raise HTTPException(status_code=response.status_code, detail=detail)
+            return response
+
+        async def read_list(endpoint, detail, **kwargs):
+            response = await sonarr_request(client.get, endpoint, (200,), detail, **kwargs)
+            try:
+                items = response.json()
+            except ValueError as exc:
+                raise HTTPException(status_code=502, detail=detail) from exc
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                raise HTTPException(status_code=502, detail=detail)
+            return items
+
+        def find_tvdb_match(items):
+            return next(
+                (item for item in items if positive_sonarr_id(item.get("tvdbId")) == tvdb_id),
+                None,
+            )
+
+        series = await read_list("series", "Sonarr series lookup failed")
+        show_data = find_tvdb_match(series)
+        already_present = show_data is not None
+        if not already_present:
+            results = await read_list(
+                "series/lookup", "Sonarr TVDb lookup failed", params={"term": f"tvdb:{tvdb_id}"}
+            )
+            show_data = find_tvdb_match(results)
+            if show_data is None or not show_data.get("title"):
+                raise HTTPException(status_code=404, detail="No matching series found for the stored TVDb ID")
+
+            roots = await read_list("rootfolder", "Sonarr root folder lookup failed")
+            valid_roots = {
+                path for item in roots
+                if isinstance(path := item.get("path"), str) and path.strip()
+            }
+            root = decision.get("rootFolderPath")
+            if not isinstance(root, str) or root not in valid_roots:
+                root = SONARR_ROOT_FOLDER
+            if root not in valid_roots:
+                if not allow_single_root or len(valid_roots) != 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Cannot select a Sonarr root folder for restore. Configure SONARR_ROOT_FOLDER to match a current Sonarr root.",
+                    )
+                root = next(iter(valid_roots))
+
+            profiles = await read_list("qualityprofile", "Sonarr quality profile lookup failed")
+            valid_profiles = {
+                profile_id for item in profiles
+                if (profile_id := positive_sonarr_id(item.get("id"))) is not None
+            }
+            quality = positive_sonarr_id(decision.get("qualityProfileId"))
+            if quality not in valid_profiles:
+                quality = positive_sonarr_id(SONARR_QUALITY_ID)
+            if quality not in valid_profiles:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot select a Sonarr quality profile for restore. Configure SONARR_QUALITY_ID to match a current Sonarr quality profile.",
+                )
+
+        exclusion_id = None
+        if remove_exclusion:
+            exclusions = await read_list("importlistexclusion", "Sonarr exclusion lookup failed")
+            exclusion = find_tvdb_match(exclusions)
+            if exclusion is not None:
+                exclusion_id = positive_sonarr_id(exclusion.get("id"))
+                if exclusion_id is None:
+                    raise HTTPException(status_code=502, detail="Sonarr returned an invalid exclusion ID")
+
+        if not already_present:
+            await sonarr_request(
+                client.post,
+                "series",
+                (200, 201),
+                "Sonarr add failed",
+                json={
+                    "title": show_data["title"],
+                    "tvdbId": tvdb_id,
+                    "qualityProfileId": quality,
+                    "rootFolderPath": root,
+                    "monitored": True,
+                    "addOptions": {"searchForMissingEpisodes": False, "searchForCutoffUnmetEpisodes": False},
+                    "images": show_data.get("images", []),
+                    "seasons": show_data.get("seasons", []),
+                },
+            )
+
+        if exclusion_id is not None:
+            await sonarr_request(
+                client.delete,
+                f"importlistexclusion/{exclusion_id}",
+                (200, 202, 204, 404),
+                "Sonarr exclusion removal failed",
+            )
+
+    return show_data.get("title") or decision.get("title")
+
+
 @app.post("/api/shows/{show_id}/keep")
 async def keep_show(show_id: int):
-    """Mark a show as keep - expires in 6 months."""
-    decisions = load_show_decisions()
-
-    show_info = {}
-    async with httpx.AsyncClient() as client:
-        r = await client.get(
-            f"{SONARR_URL}/api/v3/series/{show_id}",
-            headers={"X-Api-Key": SONARR_KEY},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            s = r.json()
-            poster_url = None
-            for img in s.get("images", []):
-                if img.get("coverType") == "poster":
-                    poster_url = img.get("remoteUrl") or img.get("url")
-                    break
-            show_info = {
-                "title": s.get("title"),
-                "year": s.get("year"),
-                "posterUrl": poster_url,
-            }
-
-    decisions[str(show_id)] = {
-        "action": "keep",
-        "timestamp": datetime.now().isoformat(),
-        **show_info,
-    }
-    save_show_decisions(decisions)
-    return {"ok": True, "action": "keep"}
+    """Mark a show as keep for six months."""
+    return await record_show_keep(show_id, "keep")
 
 
 @app.post("/api/shows/{show_id}/super_keep")
 async def super_keep_show(show_id: int):
-    """Mark a show as super_keep - kept forever."""
-    decisions = load_show_decisions()
-
-    show_info = {}
-    async with httpx.AsyncClient() as client:
-        r = await client.get(
-            f"{SONARR_URL}/api/v3/series/{show_id}",
-            headers={"X-Api-Key": SONARR_KEY},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            s = r.json()
-            poster_url = None
-            for img in s.get("images", []):
-                if img.get("coverType") == "poster":
-                    poster_url = img.get("remoteUrl") or img.get("url")
-                    break
-            show_info = {
-                "title": s.get("title"),
-                "year": s.get("year"),
-                "posterUrl": poster_url,
-            }
-
-    decisions[str(show_id)] = {
-        "action": "super_keep",
-        "timestamp": datetime.now().isoformat(),
-        **show_info,
-    }
-    save_show_decisions(decisions)
-    return {"ok": True, "action": "super_keep"}
+    """Mark a show as kept indefinitely."""
+    return await record_show_keep(show_id, "super_keep")
 
 
 @app.post("/api/shows/{show_id}/block")
 async def block_show(show_id: int):
-    """Remove show from Sonarr (delete files + blocklist)."""
+    """Remove a show from Sonarr and record its restore settings."""
     op_id = f"block:show:{show_id}"
     decisions = load_show_decisions()
     prior = journal_entry(op_id)
@@ -1317,28 +1432,17 @@ async def block_show(show_id: int):
         }
         save_show_decisions(decisions)
 
-    # A previous attempt already deleted upstream but lost its local record
-    # write; finish the record from the journal without re-deleting.
     if prior and prior.get("phase") == "effect_done":
         finish_record(prior.get("recovery", {}))
         journal_phase(op_id, "recorded")
         return {"ok": True, "action": "block"}
 
+    headers = {"X-Api-Key": SONARR_KEY}
+    series_url = f"{SONARR_URL}/api/v3/series/{show_id}"
     async with httpx.AsyncClient() as client:
-        # Get show details BEFORE deleting. This lookup also reconciles an
-        # interrupted previous attempt: if the series is already gone, the
-        # destructive effect happened and we finish the local record.
-        interrupted = bool(prior) and prior.get("phase") in (
-            "intent",
-            "deleting",
-            "uncertain",
-        )
-        r = await client.get(
-            f"{SONARR_URL}/api/v3/series/{show_id}",
-            headers={"X-Api-Key": SONARR_KEY},
-            timeout=15,
-        )
-        if interrupted and prior and r.status_code == 404:
+        interrupted = prior and prior.get("phase") in ("intent", "deleting", "uncertain")
+        r = await client.get(series_url, headers=headers, timeout=15)
+        if interrupted and r.status_code == 404:
             finish_record(prior.get("recovery", {}))
             journal_phase(op_id, "recorded")
             return {"ok": True, "action": "block"}
@@ -1363,16 +1467,19 @@ async def block_show(show_id: int):
             "tvdbId": s["tvdbId"],
             "posterUrl": poster_url,
         }
+        root = s.get("rootFolderPath")
+        if isinstance(root, str) and root.strip():
+            show_info["rootFolderPath"] = root
+        quality = s.get("qualityProfileId")
+        if type(quality) is int and quality > 0:
+            show_info["qualityProfileId"] = quality
 
-        # Durable intent BEFORE the first destructive effect.
         journal_begin(op_id, "block", "show", "sonarr", show_id, show_info)
         journal_phase(op_id, "deleting")
-
-        # Delete from Sonarr
         try:
             r = await client.delete(
-                f"{SONARR_URL}/api/v3/series/{show_id}",
-                headers={"X-Api-Key": SONARR_KEY},
+                series_url,
+                headers=headers,
                 params={"deleteFiles": "true", "addImportListExclusion": "true"},
                 timeout=30,
             )
@@ -1412,95 +1519,99 @@ async def skip_show(show_id: int):
     return {"ok": True, "action": "skip", "preserved": False}
 
 
+def normalize_sonarr_title(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split()).casefold()
+
+async def verify_legacy_kept_show_present(original_id, decision):
+    """Verify a legacy keep against an already-present Sonarr series."""
+    original_id = positive_sonarr_id(original_id)
+    title = normalize_sonarr_title(decision.get("title"))
+    year = positive_sonarr_id(decision.get("year"))
+    conflict = "Cannot verify this legacy keep against the current Sonarr catalog. Manual resolution is required."
+    if original_id is None or not title or year is None:
+        raise HTTPException(status_code=409, detail=conflict)
+
+    lookup_failure = "Sonarr series lookup failed"
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(
+                f"{SONARR_URL}/api/v3/series",
+                headers={"X-Api-Key": SONARR_KEY},
+                timeout=30,
+            )
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail=lookup_failure) from exc
+        if response.status_code != 200:
+            raise HTTPException(status_code=response.status_code, detail=lookup_failure)
+        try:
+            catalog = response.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=lookup_failure) from exc
+
+    if not isinstance(catalog, list) or any(not isinstance(row, dict) for row in catalog):
+        raise HTTPException(status_code=502, detail=lookup_failure)
+
+    id_matches = [row for row in catalog if positive_sonarr_id(row.get("id")) == original_id]
+    title_year_matches = [
+        row for row in catalog
+        if normalize_sonarr_title(row.get("title")) == title
+        and positive_sonarr_id(row.get("year")) == year
+    ]
+    if (
+        len(id_matches) != 1
+        or len(title_year_matches) != 1
+        or id_matches[0] is not title_year_matches[0]
+    ):
+        raise HTTPException(status_code=409, detail=conflict)
+
+    tvdb_id = positive_sonarr_id(id_matches[0].get("tvdbId"))
+    if tvdb_id is None or any(
+        row is not id_matches[0] and positive_sonarr_id(row.get("tvdbId")) == tvdb_id
+        for row in catalog
+    ):
+        raise HTTPException(status_code=409, detail=conflict)
+
+
 @app.post("/api/shows/{show_id}/unkeep")
 async def unkeep_show(show_id: int):
-    """Remove a keep/super_keep decision - show goes back to undecided."""
-    decisions = load_show_decisions()
+    """Clear a keep decision after confirming its series is in Sonarr."""
     sid = str(show_id)
-    if sid in decisions and decisions[sid].get("action") in ("keep", "super_keep"):
-        del decisions[sid]
-        save_show_decisions(decisions)
-        return {"ok": True, "action": "unkeep"}
-    raise HTTPException(status_code=404, detail="No keep decision found")
+    decision = load_show_decisions().get(sid, {})
+    if decision.get("action") not in ("keep", "super_keep"):
+        raise HTTPException(status_code=404, detail="No keep decision found")
+
+    stored_tvdb_id = decision.get("tvdbId")
+    if stored_tvdb_id is None:
+        await verify_legacy_kept_show_present(sid, decision)
+    elif positive_sonarr_id(stored_tvdb_id) is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Keep decision has an invalid stored TVDb ID. Manual resolution is required.",
+        )
+    else:
+        await restore_sonarr_show(decision, remove_exclusion=False, allow_single_root=False)
+
+    latest_decisions = load_show_decisions()
+    if latest_decisions.get(sid) == decision:
+        save_show_decisions({key: value for key, value in latest_decisions.items() if key != sid})
+    return {"ok": True, "action": "unkeep"}
 
 
 @app.post("/api/shows/{show_id}/unblock")
 async def unblock_show(show_id: int):
-    """Re-add a blocked show to Sonarr, then remove its block decision."""
-    decisions = load_show_decisions()
+    """Restore a blocked series by TVDb ID and clear its block on success."""
     sid = str(show_id)
-    if sid not in decisions or decisions[sid].get("action") != "block":
+    decision = load_show_decisions().get(sid, {})
+    if decision.get("action") != "block":
         raise HTTPException(status_code=404, detail="No block decision found")
 
-    tvdb_id = decisions[sid].get("tvdbId")
-    if not tvdb_id:
-        raise HTTPException(status_code=400, detail="No tvdbId stored - cannot re-add")
-
-    async with httpx.AsyncClient() as client:
-        exclusions = await client.get(
-            f"{SONARR_URL}/api/v3/importlistexclusion",
-            headers={"X-Api-Key": SONARR_KEY},
-            timeout=30,
-        )
-        if exclusions.status_code != 200:
-            raise HTTPException(
-                status_code=exclusions.status_code,
-                detail="Sonarr exclusion lookup failed",
-            )
-        match = next(
-            (
-                item
-                for item in exclusions.json()
-                if str(item.get("tvdbId")) == str(tvdb_id)
-            ),
-            None,
-        )
-        if match:
-            removed = await client.delete(
-                f"{SONARR_URL}/api/v3/importlistexclusion/{match['id']}",
-                headers={"X-Api-Key": SONARR_KEY},
-                timeout=30,
-            )
-            if removed.status_code not in (200, 202, 204, 404):
-                raise HTTPException(
-                    status_code=removed.status_code,
-                    detail="Sonarr exclusion removal failed",
-                )
-
-        r = await client.get(
-            f"{SONARR_URL}/api/v3/series/lookup",
-            headers={"X-Api-Key": SONARR_KEY},
-            params={"term": f"tvdb:{tvdb_id}"},
-            timeout=15,
-        )
-        if r.status_code != 200 or not r.json():
-            raise HTTPException(status_code=404, detail="Show not found on TVDB")
-
-        show_data = r.json()[0]
-        add_payload = {
-            "title": show_data["title"],
-            "tvdbId": tvdb_id,
-            "qualityProfileId": SONARR_QUALITY_ID,
-            "rootFolderPath": SONARR_ROOT_FOLDER,
-            "monitored": True,
-            "addOptions": {"searchForMissingEpisodes": False},
-            "images": show_data.get("images", []),
-            "seasons": show_data.get("seasons", []),
-        }
-        r = await client.post(
-            f"{SONARR_URL}/api/v3/series",
-            headers={"X-Api-Key": SONARR_KEY},
-            json=add_payload,
-            timeout=30,
-        )
-        if r.status_code not in (200, 201):
-            raise HTTPException(
-                status_code=r.status_code, detail=f"Sonarr add failed: {r.text}"
-            )
-
-    del decisions[sid]
-    save_show_decisions(decisions)
-    return {"ok": True, "action": "unblock", "title": show_data["title"]}
+    title = await restore_sonarr_show(decision, remove_exclusion=True, allow_single_root=True)
+    latest_decisions = load_show_decisions()
+    if latest_decisions.get(sid) == decision:
+        save_show_decisions({key: value for key, value in latest_decisions.items() if key != sid})
+    return {"ok": True, "action": "unblock", "title": title}
 
 
 @app.post("/api/shows/{show_id}/clean")
