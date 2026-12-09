@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity() {
         // falls back to the default instead of crashing request construction.
         val serverUrl = BackendUrl.resolve(prefs.getString("server_url", null))
         api = ApiClient(serverUrl, storedApiToken(this))
+        @Suppress("UNCHECKED_CAST")
+        val retained = lastCustomNonConfigurationInstance as? DeferredActions<Removal>
+        if (retained != null) removals = retained
 
         // Show splash screen
         setContentView(R.layout.activity_splash)
@@ -67,12 +70,14 @@ class MainActivity : AppCompatActivity() {
 
         // After delay, load main UI
         window.decorView.postDelayed({
+            if (isDestroyed) return@postDelayed
             binding = ActivityMainBinding.inflate(layoutInflater)
             setContentView(binding.root)
             setupButtons()
             setupNavigation()
             setupAdaptiveLayout()
             updateActionAccessibility()
+            updateRemovalBanner()
             loadMovies()
             checkForUpdates()
         }, 2000)
@@ -125,12 +130,11 @@ class MainActivity : AppCompatActivity() {
         if (::binding.isInitialized) reloadCurrentQueue()
     }
 
-    override fun onStop() {
-        super.onStop()
-        // Leaving the screen cancels an uncommitted destructive action.
-        undoRunnable?.let { undoHandler?.removeCallbacks(it) }
-        pendingBlock = null
-        if (::binding.isInitialized) findViewById<View>(R.id.undoBanner).visibility = View.GONE
+    override fun onRetainCustomNonConfigurationInstance(): Any = removals
+
+    override fun onDestroy() {
+        removalHandler.removeCallbacks(removalTimeout)
+        super.onDestroy()
     }
 
     private fun reloadCurrentQueue() {
@@ -581,21 +585,13 @@ class MainActivity : AppCompatActivity() {
         binding.btnSkip.setOnLongClickListener {
             if (mode == "shows" && shows.isNotEmpty() && currentIndex < shows.size) {
                 val show = shows[currentIndex]
-                val showIndex = currentIndex
-                animateCardOut(false) {
-                    showUndoBanner("\"${show.title}\" files will be removed") {
-                        currentIndex = showIndex
-                        showCurrentCard()
-                    }
-                    pendingBlock = {
-                        submitDecision { cb ->
-                            api.cleanShow(show.id) { ok, error ->
-                                cb(ok, error)
-                                if (ok) runOnUiThread { android.widget.Toast.makeText(this, "🧹 Cleaned: ${show.title}", android.widget.Toast.LENGTH_SHORT).show() }
-                            }
+                deferRemoval("show:${show.id}", "\"${show.title}\" files will be removed") { cb ->
+                    api.cleanShow(show.id) { ok, error ->
+                        cb(ok, error)
+                        if (ok) runOnUiThread {
+                            Toast.makeText(this, "🧹 Cleaned: ${show.title}", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    advanceCard()
                 }
             }
             true
@@ -604,55 +600,53 @@ class MainActivity : AppCompatActivity() {
 
     private fun blockWithUndo() {
         val movie = movies[currentIndex]
-        val movieIndex = currentIndex
-        animateCardOut(false) {
-            showUndoBanner("\"${movie.title}\" will be deleted") {
-                currentIndex = movieIndex
-                showCurrentCard()
-            }
-            pendingBlock = { submitDecision { cb -> api.blockMovie(movie.id, cb) } }
-            advanceCard()
+        deferRemoval("movie:${movie.id}", "\"${movie.title}\" will be deleted") { cb ->
+            api.blockMovie(movie.id, cb)
         }
     }
 
     private fun blockShowWithUndo() {
         val show = shows[currentIndex]
-        val showIndex = currentIndex
-        animateCardOut(false) {
-            showUndoBanner("\"${show.title}\" will be deleted") {
-                currentIndex = showIndex
-                showCurrentCard()
-            }
-            pendingBlock = { submitDecision { cb -> api.blockShow(show.id, cb) } }
-            advanceCard()
+        deferRemoval("show:${show.id}", "\"${show.title}\" will be deleted") { cb ->
+            api.blockShow(show.id, cb)
         }
     }
 
     private fun dislikeDiscoverWithUndo() {
         val item = discoverItems[currentIndex]
-        val itemIndex = currentIndex
         val itemType = discoverType
-        animateCardOut(false) {
-            showUndoBanner("\"${item.title}\" will be added to Import List Exclusions") {
-                currentIndex = itemIndex
-                showCurrentCard()
-            }
-            pendingBlock = {
-                submitDecision { cb ->
-                    api.dislikeDiscover(item.tmdbId, item.title, item.year, item.posterUrl, itemType, cb)
-                }
-            }
-            advanceCard()
+        deferRemoval("discover:$itemType:${item.tmdbId}", "\"${item.title}\" will be added to Import List Exclusions") { cb ->
+            api.dislikeDiscover(item.tmdbId, item.title, item.year, item.posterUrl, itemType, cb)
         }
     }
 
-    private var undoHandler: android.os.Handler? = null
-    private var undoRunnable: Runnable? = null
-    private var pendingBlock: (() -> Unit)? = null
+    private class Removal(
+        val message: String,
+        val send: MainActivity.((Boolean, String?) -> Unit) -> Unit
+    )
+
+    private var removals = DeferredActions<Removal>(android.os.SystemClock::uptimeMillis)
+    private val removalHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val removalTimeout = Runnable { updateRemovalBanner() }
+
+    private fun deferRemoval(
+        key: String,
+        message: String,
+        send: MainActivity.((Boolean, String?) -> Unit) -> Unit
+    ) {
+        if (!removals.enqueue(key, Removal(message, send))) {
+            Toast.makeText(this, "Removal already pending", Toast.LENGTH_SHORT).show()
+            showCurrentCard()
+            return
+        }
+        updateRemovalBanner()
+        advanceCard()
+    }
 
     private fun reportActionFailure(ok: Boolean, error: String?) {
         if (ok) return
         runOnUiThread {
+            if (isDestroyed || !::binding.isInitialized) return@runOnUiThread
             Toast.makeText(this, error ?: "Action failed", Toast.LENGTH_LONG).show()
             reloadCurrentQueue()
         }
@@ -668,32 +662,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showUndoBanner(message: String, onUndo: () -> Unit) {
+    private fun updateRemovalBanner() {
+        removalHandler.removeCallbacks(removalTimeout)
+        removals.takeDue()?.let { action ->
+            submitDecision { cb ->
+                action.value.send(this) { ok, error ->
+                    runOnUiThread {
+                        removals.finish(action)
+                        cb(ok, error)
+                    }
+                }
+            }
+        }
+
         val banner = findViewById<LinearLayout>(R.id.undoBanner)
-        val tvMessage = findViewById<TextView>(R.id.tvUndoMessage)
-        val btnUndo = findViewById<Button>(R.id.btnUndoAction)
-
-        // Cancel any existing timer and pending block
-        undoRunnable?.let { undoHandler?.removeCallbacks(it) }
-        pendingBlock = null
-
-        tvMessage.text = message
-        btnUndo.setOnClickListener {
-            onUndo()
+        val action = removals.head
+        if (action == null) {
             banner.visibility = View.GONE
-            undoRunnable?.let { undoHandler?.removeCallbacks(it) }
-            pendingBlock = null
+            return
+        }
+        findViewById<TextView>(R.id.tvUndoMessage).text = action.value.message
+        findViewById<Button>(R.id.btnUndoAction).setOnClickListener {
+            if (removals.undo(action)) {
+                reloadCurrentQueue()
+            }
+            updateRemovalBanner()
         }
         banner.visibility = View.VISIBLE
-
-        // After 10 seconds, execute the destructive action and hide the banner.
-        undoHandler = android.os.Handler(mainLooper)
-        undoRunnable = Runnable {
-            banner.visibility = View.GONE
-            pendingBlock?.invoke()
-            pendingBlock = null
-        }
-        undoHandler?.postDelayed(undoRunnable!!, 10000)
+        removalHandler.postAtTime(removalTimeout, removals.deadline)
     }
 
     private fun loadMovies() {
@@ -901,6 +897,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (event.action == android.view.MotionEvent.ACTION_CANCEL ||
+                        binding.cardContainer.getChildAt(0) !== cardView
+                    ) {
+                        v.animate().translationX(0f).translationY(0f).rotation(0f).setDuration(200).start()
+                        tvKeepLabel.visibility = View.GONE
+                        tvBlockLabel.visibility = View.GONE
+                        currentX = 0f
+                        currentY = 0f
+                        return@setOnTouchListener true
+                    }
                     if (abs(currentX) > threshold && abs(currentX) > abs(currentY)) {
                         val goRight = currentX > 0
                         if (goRight) {
@@ -1075,6 +1081,16 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (event.action == android.view.MotionEvent.ACTION_CANCEL ||
+                        binding.cardContainer.getChildAt(0) !== cardView
+                    ) {
+                        v.animate().translationX(0f).translationY(0f).rotation(0f).setDuration(200).start()
+                        tvKeepLabel.visibility = View.GONE
+                        tvBlockLabel.visibility = View.GONE
+                        currentX = 0f
+                        currentY = 0f
+                        return@setOnTouchListener true
+                    }
                     if (abs(currentX) > threshold && abs(currentX) > abs(currentY)) {
                         val goRight = currentX > 0
                         if (goRight) {
@@ -1315,6 +1331,16 @@ class MainActivity : AppCompatActivity() {
                     } else { false }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    if (event.action == android.view.MotionEvent.ACTION_CANCEL ||
+                        binding.cardContainer.getChildAt(0) !== cardView
+                    ) {
+                        v.animate().translationX(0f).translationY(0f).rotation(0f).setDuration(200).start()
+                        tvKeepLabel.visibility = View.GONE
+                        tvBlockLabel.visibility = View.GONE
+                        currentX = 0f
+                        currentY = 0f
+                        return@setOnTouchListener true
+                    }
                     if (abs(currentX) > threshold && abs(currentX) > abs(currentY)) {
                         val goRight = currentX > 0
                         if (goRight) {
